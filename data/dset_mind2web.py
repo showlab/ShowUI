@@ -96,6 +96,8 @@ class Mind2WebDataset(torch.utils.data.Dataset):
             self.json_data = json.load(f)
         self.num_turn = args_dict.get('num_turn', 0)
         self.num_history = args_dict.get('num_history', 0)
+        # A previous click must be normalized against its own screenshot.
+        self._image_sizes = {row['img_url']: row['img_size'] for row in self.json_data} if self.num_history else {}
         self.interleaved_history = args_dict.get('interleaved_history', 'tttt')
         assert self.interleaved_history in ['tttt', 'vvvv', 'vtvt']
         self.random_sample = args_dict.get('random_sample', False)
@@ -127,11 +129,32 @@ class Mind2WebDataset(torch.utils.data.Dataset):
         x = F.pad(x, (0, padw, 0, padh))
         return x
 
-    def append_history_image(self, sample, num_history, image_list, url_only=False):
+    def _history_steps(self, sample, num_history):
         if num_history == 0:
-            return image_list
-        step_history = sample['step_history']
-        for i, step in enumerate(step_history[-num_history:], start=1):
+            return
+        steps = sample['step_history']
+        for i in range(max(0, len(steps) - num_history), len(steps)):
+            step = steps[i]
+            if 'step' in step:
+                yield step
+                continue
+
+            # prepare/hf_mind2web.py stores raw actions and their descriptions separately.
+            filename = f"{sample['annot_id']}-{step['action_uid']}.jpg"
+            if filename not in self._image_sizes:
+                # A subset of the metadata may omit the row for a previous screenshot.
+                with Image.open(os.path.join(self.IMG_DIR, filename)) as image:
+                    self._image_sizes[filename] = image.size
+            yield {
+                'step': step,
+                'step_repr': sample['repr_history'][i],
+                'img_url': filename,
+                'img_size': self._image_sizes[filename],
+                'task': sample['task'],
+            }
+
+    def append_history_image(self, sample, num_history, image_list, url_only=False):
+        for step in self._history_steps(sample, num_history):
             image_path = os.path.join(self.IMG_DIR, step["img_url"])
             if url_only:
                 image_list.append(image_path)
@@ -147,10 +170,9 @@ class Mind2WebDataset(torch.utils.data.Dataset):
             assert len(image_list) == 1
             return curr_dict
 
-        step_history = sample['step_history']
         action_history = []
         action_prefix = []
-        for i, step in enumerate(step_history[-num_history:]):
+        for i, step in enumerate(self._history_steps(sample, num_history)):
             action = get_answer(step, step['step'], step['step_repr'])
             max_pixels = max(self.min_pixels, self.max_pixels * decay_factor ** (num_history - i))
             if interleaved_history == 'vvtt':
